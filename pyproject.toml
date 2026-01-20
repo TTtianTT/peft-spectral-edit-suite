@@ -1,0 +1,83 @@
+[build-system]
+requires = ["setuptools>=61.0", "wheel"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pess"
+version = "0.1.0"
+description = "PEFT Spectral Edit Suite - Unified toolkit for LoRA spectral editing and evaluation"
+readme = "README.md"
+license = {text = "MIT"}
+requires-python = ">=3.9"
+authors = [
+    {name = "PESS Team"}
+]
+keywords = [
+    "lora",
+    "peft",
+    "spectral-editing",
+    "llm",
+    "fine-tuning",
+    "evaluation",
+]
+classifiers = [
+    "Development Status :: 3 - Alpha",
+    "Intended Audience :: Developers",
+    "Intended Audience :: Science/Research",
+    "License :: OSI Approved :: MIT License",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Topic :: Scientific/Engineering :: Artificial Intelligence",
+]
+
+dependencies = [
+    "torch>=2.0.0",
+    "transformers>=4.40.0",
+    "peft>=0.10.0",
+    "datasets>=2.18.0",
+    "safetensors>=0.4.0",
+    "numpy>=1.24.0",
+]
+
+[project.optional-dependencies]
+vllm = [
+    "vllm>=0.4.0",
+]
+dev = [
+    "pytest>=7.0.0",
+    "pytest-cov>=4.0.0",
+    "black>=23.0.0",
+    "ruff>=0.1.0",
+]
+all = [
+    "pess[vllm,dev]",
+]
+
+[project.scripts]
+pess = "pess.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/pess/peft-spectral-edit-suite"
+Documentation = "https://github.com/pess/peft-spectral-edit-suite#readme"
+Repository = "https://github.com/pess/peft-spectral-edit-suite"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["pess*"]
+
+[tool.black]
+line-length = 100
+target-version = ["py39", "py310", "py311"]
+
+[tool.ruff]
+line-length = 100
+target-version = "py39"
+select = ["E", "F", "I", "W"]
+ignore = ["E501"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "-v --tb=short"
