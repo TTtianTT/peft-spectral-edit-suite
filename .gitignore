@@ -1,9 +1,22 @@
 # python
 __pycache__/
-*.pyc
+*.py[cod]
 .venv/
 venv/
 .env
+.env.*
+
+# packaging
+build/
+dist/
+*.egg-info/
+
+# tooling
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.coverage
+coverage.xml
 
 # logs & experiment
 runs/
@@ -12,6 +25,12 @@ wandb/
 logs/
 *.log
 
+# model weights
+*.safetensors
+*.bin
+*.pt
+*.pth
+
 # data & cache
 data/
 datasets/
@@ -19,13 +38,10 @@ datasets/
 hf_cache/
 *.arrow
 
-# model weights
-*.safetensors
-*.bin
-*.pt
-*.pth
+# outputs
+artifacts/
+artifacts_test*/
 
 # misc
 .DS_Store
-artifacts/
-artifacts_test/
+Thumbs.db

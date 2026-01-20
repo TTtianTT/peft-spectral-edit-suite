@@ -1,224 +1,134 @@
-# PESS - PEFT Spectral Edit Suite
+# PESS (PEFT Spectral Edit Suite)
 
-A unified toolkit for LoRA spectral editing and evaluation, integrating:
-- **peft-sft-lab**: Training and evaluation pipeline for PEFT methods
-- **lora-spectral-edit**: Post-hoc spectral editing of LoRA adapters
+PESS is a CLI and Python library for running LoRA spectral editing experiments end-to-end. It
+finds adapter runs, applies spectral edits with `lora-spectral-edit`, evaluates with
+`peft-sft-lab`/`lora-spectral-edit`, and summarizes results into CSV and Markdown.
 
-## Quick Start
+## Features
 
-### Installation
+- Discover and manifest LoRA adapters across training runs.
+- Apply five spectral edit policies (baseline + 4 edits).
+- Evaluate on GSM8K, HumanEval, IFEval, and CommonsenseQA.
+- Multi-GPU execution with optional vLLM acceleration.
+- Reproducibility capture (git hashes, seeds, configs).
+
+## Requirements
+
+- Python 3.9+
+- CUDA GPUs for editing/eval
+- Local checkouts of:
+  - `peft-sft-lab` (default: `/home/zailongtian/workspace/peft-sft-lab`)
+  - `lora-spectral-edit` (default: `/home/zailongtian/workspace/lora-spectral-edit`)
+
+Override the repo paths with `--peft_sft_lab_root` and `--lora_spectral_edit_root`.
+
+## Install
 
 ```bash
-cd /home/zailongtian/workspace/peft-spectral-edit-suite
 pip install -e .
-
-# For vLLM support (recommended for faster evaluation)
+# Optional: vLLM acceleration for evaluation
 pip install -e ".[vllm]"
 ```
 
-### One-Command Full Sweep (Llama-3.1-8B)
+## Quick start
 
 ```bash
 pess sweep \
-  --runs_root /home/zailongtian/workspace/peft-sft-lab/runs/meta-llama-Llama-3.1-8B \
+  --runs_root /path/to/runs/meta-llama-Llama-3.1-8B \
   --tasks metamath,magicoder,alpaca,csqa \
-  --cuda_devices 0,1,2,3 \
-  --use_vllm
-```
-
-This will:
-1. **Discover** all trained adapters under the runs directory
-2. **Edit** each adapter with all 5 policies (baseline + 4 edits)
-3. **Evaluate** each edited adapter on its corresponding task
-4. **Summarize** results into CSV/Markdown reports
-
-## CLI Commands
-
-### `pess discover` - Scan and Build Manifest
-
-Scans the runs directory and creates a manifest JSON file listing all discovered adapters.
-
-```bash
-pess discover \
-  --runs_root /path/to/runs \
-  --tasks metamath,csqa \
-  --out_root ./artifacts
-```
-
-### `pess edit` - Generate Edited Adapters
-
-Applies spectral editing policies to adapters.
-
-```bash
-pess edit \
-  --runs_root /path/to/runs \
-  --policies baseline,abs_select,smooth_abs \
-  --cuda_devices 0,1
-```
-
-### `pess eval` - Evaluate Adapters
-
-Evaluates adapters (baseline or edited) on their respective tasks.
-
-```bash
-pess eval \
-  --runs_root /path/to/runs \
-  --policies baseline,abs_select \
-  --use_vllm \
   --cuda_devices 0,1,2,3
 ```
 
-### `pess sweep` - End-to-End Pipeline
+vLLM is enabled by default for evaluation; disable with `--no_vllm`.
 
-Runs the complete pipeline: discover → edit → eval → summarize.
+## Command overview
 
-```bash
-pess sweep \
-  --runs_root /path/to/runs \
-  --tasks metamath,magicoder,alpaca,csqa \
-  --policies baseline,random_index,smooth_abs,abs_select,grad_direction \
-  --cuda_devices 0,1,2,3 \
-  --use_vllm
-```
+- `pess discover`: Scan runs and write a manifest.
+- `pess edit`: Apply spectral edits to adapters.
+- `pess eval`: Evaluate baseline and edited adapters.
+- `pess sweep`: Discover -> edit -> eval -> summarize.
+- `pess summarize`: Aggregate results into CSV/JSON/Markdown.
 
-### `pess summarize` - Aggregate Results
-
-Generates summary tables from evaluation results.
+Examples:
 
 ```bash
+pess discover --runs_root /path/to/runs --tasks metamath,csqa --out_root ./artifacts
+pess edit --runs_root /path/to/runs --policies baseline,abs_select --cuda_devices 0,1
+pess eval --runs_root /path/to/runs --policies baseline,abs_select --no_vllm
+pess sweep --runs_root /path/to/runs --max_runs 1 --sequential
 pess summarize --out_root ./artifacts
 ```
 
-## Supported Policies
+Common flags:
+
+- `--manifest` use a previously generated manifest (edit/eval).
+- `--force` re-run even if outputs exist.
+- `--sequential` disable parallel evaluation.
+- `--parallel_workers` set worker count (default: 4).
+- `--cuda_devices` comma-separated list of GPU IDs (default: 0,1,2,3).
+
+## Runs layout
+
+PESS expects one of these layouts under `--runs_root`:
+
+```
+{runs_root}/{base_model_slug}/{task}/{peft_method}/{profile}/{rank}/seed{N}/
+```
+
+or when `runs_root` already points at `{base_model_slug}`:
+
+```
+{runs_root}/{task}/{peft_method}/{profile}/{rank}/seed{N}/
+```
+
+Each `seed{N}` directory must include:
+
+- `adapter_config.json`
+- `adapter_model.safetensors` or `adapter_model.bin`
+
+Directories named `checkpoint-*` are ignored.
+
+## Output layout
+
+Default output root is `./artifacts`:
+
+```
+artifacts/
+  manifests/
+  edited_adapters/
+  results/
+  reports/
+```
+
+Key files:
+
+- `artifacts/manifests/manifest_*.json`
+- `artifacts/edited_adapters/{run_id}/{policy}/`
+- `artifacts/results/results.jsonl` and `artifacts/results/results.csv`
+- `artifacts/results/summary.csv`
+- `artifacts/reports/summary.md`, `artifacts/reports/summary.json`
+- `artifacts/reports/sweep_info.json`, `artifacts/reports/sweep_summary.json`
+
+## Policies
 
 | Policy | Description |
 |--------|-------------|
-| `baseline` | No editing (original adapter) |
-| `random_index` | Random selection of components (control baseline) |
-| `smooth_abs` | Continuous sigmoid gating based on gradient magnitude |
+| `baseline` | Original adapter (no edit) |
+| `random_index` | Random component selection (control) |
+| `smooth_abs` | Continuous sigmoid gating by gradient magnitude |
 | `abs_select` | Discrete selection: amplify high-gradient, suppress low-gradient |
-| `grad_direction` | Gradient descent update on singular values |
+| `grad_direction` | Gradient-descent update on singular values |
 
-## Task-Evaluation Mapping
+## Task to evaluation mapping
 
-| Training Task | Evaluation |
-|---------------|------------|
+| Training task | Evaluation |
+|--------------|------------|
 | `metamath` | GSM8K (5-shot, greedy) |
 | `magicoder` | HumanEval (pass@1) |
 | `alpaca` | IFEval (compliance rate) |
 | `csqa` | CommonsenseQA (accuracy) |
 
-## Directory Structure
-
-### Runs Directory (Input)
-
-Expected structure under `--runs_root`:
-
-```
-{runs_root}/
-├── {task}/                          # e.g., metamath, csqa
-│   ├── {peft_method}/               # e.g., lora, pissa
-│   │   ├── {profile}/               # e.g., profile-paper_math_ift_3ep
-│   │   │   ├── {rank}/              # e.g., rank-16
-│   │   │   │   └── seed{N}/         # e.g., seed42
-│   │   │   │       ├── adapter_config.json
-│   │   │   │       ├── adapter_model.safetensors
-│   │   │   │       ├── run_args.json
-│   │   │   │       └── ...
-```
-
-**Note:** `checkpoint-*` directories are automatically excluded.
-
-### Output Directory (Artifacts)
-
-```
-./artifacts/
-├── manifests/
-│   └── manifest_2024-01-15T10-30-00.json
-├── edited_adapters/
-│   └── {run_id}/
-│       ├── baseline/
-│       ├── abs_select/
-│       ├── smooth_abs/
-│       └── ...
-├── results/
-│   ├── results.jsonl
-│   ├── results.csv
-│   ├── summary.csv
-│   └── eval_outputs/
-│       └── {run_id}/{policy}/{task}/
-└── reports/
-    ├── summary.md
-    ├── summary.json
-    └── sweep_info.json
-```
-
-## GPU Control
-
-- Only CUDA devices 0, 1, 2, 3 are allowed
-- Use `--cuda_devices` to specify which GPUs to use
-- Parallel workers are distributed across GPUs in round-robin fashion
-
-```bash
-# Use only GPUs 0 and 2
-pess sweep --runs_root /path/to/runs --cuda_devices 0,2 --parallel_workers 2
-```
-
-## Adding a New Policy
-
-1. Add the policy name to `SUPPORTED_POLICIES` in `pess/config.py`
-2. Add the mode mapping in `POLICY_TO_MODE` in `pess/edit.py`
-3. Implement any policy-specific CLI arguments in `pess/edit.py`
-4. Update the policy defaults in `EditConfig.for_policy()` in `pess/config.py`
-
-Example:
-```python
-# In config.py
-class EditPolicy(str, Enum):
-    ...
-    MY_NEW_POLICY = "my_new_policy"
-
-# In edit.py
-POLICY_TO_MODE = {
-    ...
-    "my_new_policy": "lora_spectral_edit_mode_name",
-}
-```
-
-## Reproducibility
-
-PESS captures reproducibility information for each sweep:
-
-- Git commit hashes of all three repositories (pess, peft-sft-lab, lora-spectral-edit)
-- Git status (clean/dirty) for each repo
-- Global random seed
-- Python version
-- Timestamp
-
-This information is saved to `artifacts/reports/sweep_info.json`.
-
-### Setting Seeds
-
-```bash
-pess sweep --runs_root /path/to/runs --seed 42
-```
-
-## Smoke Test
-
-Run a quick test on a single adapter:
-
-```bash
-# Test with one adapter, two policies, sequential execution
-pess sweep \
-  --runs_root /home/zailongtian/workspace/peft-sft-lab/runs/meta-llama-Llama-3.1-8B \
-  --tasks csqa \
-  --policies baseline,abs_select \
-  --max_runs 1 \
-  --sequential \
-  --cuda_devices 0
-```
-
-## Programmatic Usage
+## Programmatic usage
 
 ```python
 from pess import (
@@ -229,7 +139,6 @@ from pess import (
     PESSConfig,
 )
 
-# Build config
 config = PESSConfig(
     runs_root="/path/to/runs",
     out_root="./artifacts",
@@ -238,20 +147,17 @@ config = PESSConfig(
 )
 config.ensure_dirs()
 
-# Discover runs
 entries = discover_runs(
     runs_root=config.runs_root,
     tasks=["metamath", "csqa"],
 )
 
-# Edit adapters
 edit_adapters(
     entries=entries,
     policies=["baseline", "abs_select"],
     config=config,
 )
 
-# Evaluate
 evaluate_adapters(
     entries=entries,
     policies=["baseline", "abs_select"],
@@ -259,43 +165,26 @@ evaluate_adapters(
     config=config,
 )
 
-# Summarize
 summarize_results(config=config)
 ```
 
+## Adding a new policy
+
+1. Add the policy to `SUPPORTED_POLICIES` in `pess/config.py`.
+2. Add a mode mapping in `pess/edit.py` (`POLICY_TO_MODE`).
+3. Update defaults in `EditConfig.for_policy()` in `pess/config.py`.
+
+## Reproducibility
+
+`sweep` captures git hashes, environment info, and config values in
+`artifacts/reports/sweep_info.json`. A stage summary is saved to
+`artifacts/reports/sweep_summary.json`.
+
 ## Troubleshooting
 
-### "Invalid adapter" errors
-
-Ensure the adapter directory contains:
-- `adapter_config.json`
-- `adapter_model.safetensors` or `adapter_model.bin`
-
-### vLLM out of memory
-
-- Reduce `--parallel_workers`
-- Use fewer `--cuda_devices`
-- Use `--no_vllm` to fall back to transformers
-
-### Editing timeout
-
-Editing uses a 30-minute timeout. For very large models, you may need to modify this in `pess/edit.py`.
-
-## Dependencies
-
-Core:
-- torch >= 2.0.0
-- transformers >= 4.40.0
-- peft >= 0.10.0
-- datasets >= 2.18.0
-- safetensors >= 0.4.0
-
-Optional:
-- vllm >= 0.4.0 (for faster evaluation)
-
-External (referenced, not bundled):
-- peft-sft-lab (at `/home/zailongtian/workspace/peft-sft-lab`)
-- lora-spectral-edit (at `/home/zailongtian/workspace/lora-spectral-edit`)
+- "Invalid adapter": ensure `adapter_config.json` and adapter weights exist.
+- vLLM OOM: lower `--parallel_workers`, use fewer `--cuda_devices`, or pass `--no_vllm`.
+- Editing timeout: increase the 30-minute timeout in `pess/edit.py` if needed.
 
 ## License
 
