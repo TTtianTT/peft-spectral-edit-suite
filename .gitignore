@@ -1,0 +1,31 @@
+# python
+__pycache__/
+*.pyc
+.venv/
+venv/
+.env
+
+# logs & experiment
+runs/
+checkpoints/
+wandb/
+logs/
+*.log
+
+# data & cache
+data/
+datasets/
+.cache/
+hf_cache/
+*.arrow
+
+# model weights
+*.safetensors
+*.bin
+*.pt
+*.pth
+
+# misc
+.DS_Store
+artifacts/
+artifacts_test/
