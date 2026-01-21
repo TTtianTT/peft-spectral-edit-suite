@@ -6,9 +6,30 @@ from collections import defaultdict
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 
-from .config import PESSConfig, TASK_EVAL_MAP, SUPPORTED_POLICIES
+from .config import PESSConfig, TASK_EVAL_MAP, SUPPORTED_POLICIES, EvalStatus
 from .io import read_jsonl, write_csv, save_json
 from .utils import get_logger
+
+
+def is_successful_result(result: Dict[str, Any]) -> bool:
+    """
+    Check if a result represents a successful evaluation.
+
+    Uses the status field if available (new format), falls back to
+    checking for error field (backwards compatibility).
+
+    Args:
+        result: Result dictionary
+
+    Returns:
+        True if the result is successful
+    """
+    # New format: use status field
+    if "status" in result:
+        return result["status"] == EvalStatus.OK
+
+    # Backwards compatibility: check error field
+    return result.get("error") is None
 
 
 def summarize_results(
@@ -40,9 +61,9 @@ def summarize_results(
     results = read_jsonl(results_path)
     logger.info(f"Loaded {len(results)} results")
 
-    # Filter out errors
-    valid_results = [r for r in results if r.get("error") is None]
-    error_results = [r for r in results if r.get("error") is not None]
+    # Filter out errors using status column (with backwards compatibility)
+    valid_results = [r for r in results if is_successful_result(r)]
+    error_results = [r for r in results if not is_successful_result(r)]
 
     logger.info(f"Valid results: {len(valid_results)}, Errors: {len(error_results)}")
 
@@ -273,10 +294,10 @@ def compare_policies(
     if comparison_policies is None:
         comparison_policies = [p for p in SUPPORTED_POLICIES if p != baseline_policy]
 
-    # Group results
+    # Group results (only successful ones)
     by_run_task = defaultdict(lambda: defaultdict(dict))
     for r in results:
-        if r.get("error"):
+        if not is_successful_result(r):
             continue
         run_id = r.get("run_id")
         task = r.get("task")

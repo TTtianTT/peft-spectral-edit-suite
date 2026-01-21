@@ -167,6 +167,12 @@ class TaskConfig:
         return asdict(self)
 
 
+class EvalStatus:
+    """Status values for evaluation results."""
+    OK = "ok"
+    FAILED = "failed"
+
+
 @dataclass
 class EvalResult:
     """Result of an evaluation run."""
@@ -177,11 +183,16 @@ class EvalResult:
     eval_type: str
     metric_name: str
     metric_value: float
+    status: str = EvalStatus.OK  # "ok" or "failed"
     edited_adapter_path: Optional[str] = None
     eval_output_path: Optional[str] = None
     gpu_id: Optional[int] = None
     duration_seconds: Optional[float] = None
     error: Optional[str] = None
+    error_type: Optional[str] = None  # e.g., "vllm_init", "timeout", "adapter_invalid"
+    full_traceback: Optional[str] = None  # Full traceback for debugging
+    runtime_info: Optional[Dict[str, Any]] = None  # CUDA memory, vLLM version, etc.
+    retry_count: int = 0  # Number of retries attempted
     timestamp: Optional[str] = None
     config: Optional[Dict[str, Any]] = None
 
@@ -192,7 +203,18 @@ class EvalResult:
     @classmethod
     def from_dict(cls, d: Dict[str, Any]) -> "EvalResult":
         """Create from dictionary."""
-        return cls(**d)
+        # Handle backwards compatibility for results without new fields
+        valid_fields = {f.name for f in cls.__dataclass_fields__.values()}
+        filtered = {k: v for k, v in d.items() if k in valid_fields}
+        # Set defaults for missing new fields
+        if "status" not in filtered:
+            filtered["status"] = EvalStatus.FAILED if filtered.get("error") else EvalStatus.OK
+        return cls(**filtered)
+
+    @property
+    def is_success(self) -> bool:
+        """Check if this result represents a successful evaluation."""
+        return self.status == EvalStatus.OK and self.error is None
 
 
 @dataclass

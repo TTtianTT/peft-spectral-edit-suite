@@ -10,9 +10,11 @@ Supports:
 
 import json
 import os
+import re
 import subprocess
 import sys
 import time
+import traceback
 from concurrent.futures import ProcessPoolExecutor, as_completed
 from pathlib import Path
 from typing import Dict, List, Optional, Any, Tuple
@@ -20,11 +22,20 @@ from typing import Dict, List, Optional, Any, Tuple
 from .config import (
     TaskConfig,
     EvalResult,
+    EvalStatus,
     RunManifestEntry,
     PESSConfig,
     TASK_EVAL_MAP,
 )
-from .io import save_json, load_json, append_jsonl, append_csv, get_result_fieldnames
+from .io import (
+    save_json,
+    load_json,
+    append_jsonl,
+    append_csv,
+    append_error_log,
+    get_result_fieldnames,
+    get_error_csv_fieldnames,
+)
 from .utils import (
     get_logger,
     get_timestamp,
@@ -33,6 +44,123 @@ from .utils import (
     is_adapter_valid,
 )
 from .edit import get_edited_adapter_path, get_base_model_for_run
+
+
+# Error type constants
+class ErrorType:
+    """Error type constants for categorizing failures."""
+    VLLM_INIT = "vllm_init"
+    VLLM_OOM = "vllm_oom"
+    CUDA_OOM = "cuda_oom"
+    TIMEOUT = "timeout"
+    ADAPTER_INVALID = "adapter_invalid"
+    OUTPUT_MISSING = "output_missing"
+    SUBPROCESS_FAILED = "subprocess_failed"
+    UNKNOWN = "unknown"
+
+
+# Patterns to detect transient vLLM errors that may benefit from retry
+VLLM_TRANSIENT_PATTERNS = [
+    r"vLLM Engine core initialization failed",
+    r"CUDA out of memory",
+    r"RuntimeError.*CUDA",
+    r"torch\.cuda\.OutOfMemoryError",
+    r"Failed to initialize.*engine",
+    r"Cannot allocate memory",
+]
+
+# Max retries for transient errors
+MAX_VLLM_RETRIES = 2
+RETRY_BASE_DELAY = 30  # seconds
+
+
+def classify_error(stderr: str, error_msg: str = "") -> Tuple[str, bool]:
+    """
+    Classify an error and determine if it's retryable.
+
+    Args:
+        stderr: Standard error output from subprocess
+        error_msg: Additional error message
+
+    Returns:
+        Tuple of (error_type, is_retryable)
+    """
+    combined = f"{stderr}\n{error_msg}".lower()
+
+    # Check for vLLM initialization errors (potentially transient)
+    if "vllm" in combined and ("init" in combined or "engine" in combined):
+        for pattern in VLLM_TRANSIENT_PATTERNS:
+            if re.search(pattern, stderr, re.IGNORECASE):
+                return ErrorType.VLLM_INIT, True
+
+    # Check for OOM errors
+    if "out of memory" in combined or "oom" in combined:
+        if "cuda" in combined:
+            return ErrorType.CUDA_OOM, False
+        if "vllm" in combined:
+            return ErrorType.VLLM_OOM, False
+        return ErrorType.CUDA_OOM, False
+
+    # Check for CUDA errors
+    if "cuda" in combined and ("error" in combined or "runtime" in combined):
+        return ErrorType.CUDA_OOM, False
+
+    return ErrorType.SUBPROCESS_FAILED, False
+
+
+def get_runtime_info(gpu_id: Optional[int] = None) -> Dict[str, Any]:
+    """
+    Capture runtime information for debugging vLLM and CUDA failures.
+
+    Args:
+        gpu_id: GPU ID being used
+
+    Returns:
+        Dictionary with runtime information
+    """
+    info = {
+        "timestamp": get_timestamp(),
+        "gpu_id": gpu_id,
+    }
+
+    # Try to get vLLM version
+    try:
+        import importlib.metadata
+        info["vllm_version"] = importlib.metadata.version("vllm")
+    except Exception:
+        info["vllm_version"] = "unknown"
+
+    # Try to get torch/CUDA info
+    try:
+        import torch
+        info["torch_version"] = torch.__version__
+        info["cuda_available"] = torch.cuda.is_available()
+        if torch.cuda.is_available():
+            info["cuda_version"] = torch.version.cuda
+            info["cuda_device_count"] = torch.cuda.device_count()
+
+            # Get memory info for the specific GPU if available
+            if gpu_id is not None and gpu_id < torch.cuda.device_count():
+                try:
+                    mem_info = torch.cuda.mem_get_info(gpu_id)
+                    info["gpu_memory_free_gb"] = round(mem_info[0] / (1024**3), 2)
+                    info["gpu_memory_total_gb"] = round(mem_info[1] / (1024**3), 2)
+                    info["gpu_name"] = torch.cuda.get_device_name(gpu_id)
+                except Exception:
+                    pass
+    except ImportError:
+        info["torch_version"] = "not installed"
+
+    # Get environment variables that might be relevant
+    env_vars = [
+        "CUDA_VISIBLE_DEVICES",
+        "VLLM_TENSOR_PARALLEL_SIZE",
+        "VLLM_MAX_MODEL_LEN",
+        "VLLM_GPU_MEMORY_UTILIZATION",
+    ]
+    info["env"] = {var: os.environ.get(var) for var in env_vars if os.environ.get(var)}
+
+    return info
 
 
 # Eval type to metric name mapping
@@ -72,18 +200,19 @@ def build_eval_command(
     output_dir.mkdir(parents=True, exist_ok=True)
 
     if eval_type == "gsm8k":
-        # Use lora-spectral-edit's eval
+        # Use peft-sft-lab's gsm8k eval
         cmd = [
-            sys.executable, "-m", "lora_spectral_edit", "eval",
+            sys.executable, "-m", "finetune.eval.eval_gsm8k",
             "--base_model", base_model,
-            "--lora_dir", str(adapter_dir),
-            "--eval_profile", "paper_math",
+            "--adapter_dir", str(adapter_dir),
+            "--output_dir", str(output_dir),
             "--seed", str(task_config.seed),
-            "--out_json", str(output_dir / "metrics_gsm8k.json"),
         ]
+        if task_config.use_vllm:
+            cmd.append("--use_vllm")
         if task_config.max_samples > 0:
             cmd.extend(["--max_samples", str(task_config.max_samples)])
-        return cmd, lora_spectral_edit_root / "src", "metrics_gsm8k.json"
+        return cmd, peft_sft_lab_root / "src", "metrics.json"
 
     elif eval_type == "humaneval":
         # Use lora-spectral-edit's humaneval eval
@@ -188,9 +317,12 @@ def evaluate_adapter(
     config: PESSConfig,
     task_config: Optional[TaskConfig] = None,
     gpu_id: Optional[int] = None,
+    max_retries: int = MAX_VLLM_RETRIES,
 ) -> EvalResult:
     """
     Evaluate a single adapter on a task.
+
+    Includes retry logic for transient vLLM errors with exponential backoff.
 
     Args:
         entry: RunManifestEntry
@@ -199,12 +331,14 @@ def evaluate_adapter(
         config: PESSConfig
         task_config: Optional TaskConfig
         gpu_id: GPU to use
+        max_retries: Maximum number of retries for transient errors
 
     Returns:
-        EvalResult
+        EvalResult with status="ok" for success or status="failed" for failures
     """
     logger = get_logger()
     start_time = time.time()
+    retry_count = 0
 
     # Determine adapter path
     if policy == "baseline":
@@ -217,6 +351,9 @@ def evaluate_adapter(
     else:
         adapter_dir = get_edited_adapter_path(entry, policy, config)
 
+    # Get eval type
+    eval_type = TASK_EVAL_MAP.get(task, task)
+
     # Validate adapter
     if not is_adapter_valid(adapter_dir):
         return EvalResult(
@@ -224,16 +361,16 @@ def evaluate_adapter(
             run_path=entry.run_path,
             policy=policy,
             task=task,
-            eval_type=TASK_EVAL_MAP.get(task, task),
-            metric_name="error",
+            eval_type=eval_type,
+            metric_name="",  # No metric for failures
             metric_value=0.0,
+            status=EvalStatus.FAILED,
             error=f"Invalid adapter at {adapter_dir}",
+            error_type=ErrorType.ADAPTER_INVALID,
+            runtime_info=get_runtime_info(gpu_id),
             timestamp=get_timestamp(),
             gpu_id=gpu_id,
         )
-
-    # Get eval type
-    eval_type = TASK_EVAL_MAP.get(task, task)
 
     # Task config defaults
     if task_config is None:
@@ -249,113 +386,166 @@ def evaluate_adapter(
     # Build output directory
     eval_output_dir = config.results_dir / "eval_outputs" / entry.run_id / policy / task
 
-    try:
-        # Build command
-        cmd, pythonpath_root, output_file = build_eval_command(
-            eval_type=eval_type,
-            base_model=base_model,
-            adapter_dir=adapter_dir,
-            output_dir=eval_output_dir,
-            task_config=task_config,
-            config=config,
-        )
+    while True:
+        try:
+            # Build command
+            cmd, pythonpath_root, output_file = build_eval_command(
+                eval_type=eval_type,
+                base_model=base_model,
+                adapter_dir=adapter_dir,
+                output_dir=eval_output_dir,
+                task_config=task_config,
+                config=config,
+            )
 
-        # Set up environment
-        env = os.environ.copy()
-        if gpu_id is not None:
-            env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
-        env["PYTHONPATH"] = str(pythonpath_root) + ":" + env.get("PYTHONPATH", "")
+            # Set up environment
+            env = os.environ.copy()
+            if gpu_id is not None:
+                env["CUDA_VISIBLE_DEVICES"] = str(gpu_id)
+            env["PYTHONPATH"] = str(pythonpath_root) + ":" + env.get("PYTHONPATH", "")
 
-        logger.info(f"Evaluating {entry.run_id}/{policy} on {task} (GPU {gpu_id})")
-        logger.debug(f"Command: {' '.join(cmd)}")
+            retry_msg = f" (retry {retry_count}/{max_retries})" if retry_count > 0 else ""
+            logger.info(f"Evaluating {entry.run_id}/{policy} on {task} (GPU {gpu_id}){retry_msg}")
+            logger.debug(f"Command: {' '.join(cmd)}")
 
-        # Run evaluation
-        result = subprocess.run(
-            cmd,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=7200,  # 2 hour timeout
-        )
+            # Run evaluation
+            result = subprocess.run(
+                cmd,
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=7200,  # 2 hour timeout
+            )
 
-        duration = time.time() - start_time
+            duration = time.time() - start_time
 
-        if result.returncode != 0:
-            error_msg = result.stderr[:1000] if result.stderr else "Unknown error"
-            logger.error(f"Eval failed for {entry.run_id}/{policy}/{task}: {error_msg}")
+            if result.returncode != 0:
+                full_stderr = result.stderr or ""
+                error_msg = full_stderr[:1000] if full_stderr else "Unknown error"
+                error_type, is_retryable = classify_error(full_stderr)
+
+                # Retry logic for transient vLLM errors
+                if is_retryable and retry_count < max_retries:
+                    retry_count += 1
+                    delay = RETRY_BASE_DELAY * (2 ** (retry_count - 1))
+                    logger.warning(
+                        f"Transient error ({error_type}) for {entry.run_id}/{policy}/{task}. "
+                        f"Retrying in {delay}s (attempt {retry_count}/{max_retries})"
+                    )
+                    time.sleep(delay)
+                    continue
+
+                logger.error(f"Eval failed for {entry.run_id}/{policy}/{task}: {error_msg}")
+                return EvalResult(
+                    run_id=entry.run_id,
+                    run_path=entry.run_path,
+                    policy=policy,
+                    task=task,
+                    eval_type=eval_type,
+                    metric_name="",  # No metric for failures
+                    metric_value=0.0,
+                    status=EvalStatus.FAILED,
+                    edited_adapter_path=str(adapter_dir),
+                    eval_output_path=str(eval_output_dir),
+                    gpu_id=gpu_id,
+                    duration_seconds=duration,
+                    error=error_msg,
+                    error_type=error_type,
+                    full_traceback=full_stderr,  # Store full stderr for debugging
+                    runtime_info=get_runtime_info(gpu_id),
+                    retry_count=retry_count,
+                    timestamp=get_timestamp(),
+                )
+
+            # Parse output
+            metric_name, metric_value = parse_eval_output(
+                eval_type, eval_output_dir, output_file
+            )
+
+            logger.info(
+                f"Eval complete: {entry.run_id}/{policy}/{task} = "
+                f"{metric_name}: {metric_value:.4f} ({format_duration(duration)})"
+            )
+
             return EvalResult(
                 run_id=entry.run_id,
                 run_path=entry.run_path,
                 policy=policy,
                 task=task,
                 eval_type=eval_type,
-                metric_name="error",
-                metric_value=0.0,
+                metric_name=metric_name,
+                metric_value=metric_value,
+                status=EvalStatus.OK,
                 edited_adapter_path=str(adapter_dir),
                 eval_output_path=str(eval_output_dir),
                 gpu_id=gpu_id,
                 duration_seconds=duration,
-                error=error_msg,
+                retry_count=retry_count,
                 timestamp=get_timestamp(),
+                config=task_config.to_dict(),
             )
 
-        # Parse output
-        metric_name, metric_value = parse_eval_output(
-            eval_type, eval_output_dir, output_file
-        )
-
-        logger.info(
-            f"Eval complete: {entry.run_id}/{policy}/{task} = "
-            f"{metric_name}: {metric_value:.4f} ({format_duration(duration)})"
-        )
-
-        return EvalResult(
-            run_id=entry.run_id,
-            run_path=entry.run_path,
-            policy=policy,
-            task=task,
-            eval_type=eval_type,
-            metric_name=metric_name,
-            metric_value=metric_value,
-            edited_adapter_path=str(adapter_dir),
-            eval_output_path=str(eval_output_dir),
-            gpu_id=gpu_id,
-            duration_seconds=duration,
-            timestamp=get_timestamp(),
-            config=task_config.to_dict(),
-        )
-
-    except subprocess.TimeoutExpired:
-        duration = time.time() - start_time
-        return EvalResult(
-            run_id=entry.run_id,
-            run_path=entry.run_path,
-            policy=policy,
-            task=task,
-            eval_type=eval_type,
-            metric_name="error",
-            metric_value=0.0,
-            error="Evaluation timed out after 2 hours",
-            gpu_id=gpu_id,
-            duration_seconds=duration,
-            timestamp=get_timestamp(),
-        )
-    except Exception as e:
-        duration = time.time() - start_time
-        logger.error(f"Eval exception for {entry.run_id}/{policy}/{task}: {e}")
-        return EvalResult(
-            run_id=entry.run_id,
-            run_path=entry.run_path,
-            policy=policy,
-            task=task,
-            eval_type=eval_type,
-            metric_name="error",
-            metric_value=0.0,
-            error=str(e),
-            gpu_id=gpu_id,
-            duration_seconds=duration,
-            timestamp=get_timestamp(),
-        )
+        except subprocess.TimeoutExpired:
+            duration = time.time() - start_time
+            return EvalResult(
+                run_id=entry.run_id,
+                run_path=entry.run_path,
+                policy=policy,
+                task=task,
+                eval_type=eval_type,
+                metric_name="",  # No metric for failures
+                metric_value=0.0,
+                status=EvalStatus.FAILED,
+                error="Evaluation timed out after 2 hours",
+                error_type=ErrorType.TIMEOUT,
+                runtime_info=get_runtime_info(gpu_id),
+                retry_count=retry_count,
+                gpu_id=gpu_id,
+                duration_seconds=duration,
+                timestamp=get_timestamp(),
+            )
+        except FileNotFoundError as e:
+            duration = time.time() - start_time
+            logger.error(f"Output file not found for {entry.run_id}/{policy}/{task}: {e}")
+            return EvalResult(
+                run_id=entry.run_id,
+                run_path=entry.run_path,
+                policy=policy,
+                task=task,
+                eval_type=eval_type,
+                metric_name="",  # No metric for failures
+                metric_value=0.0,
+                status=EvalStatus.FAILED,
+                error=str(e),
+                error_type=ErrorType.OUTPUT_MISSING,
+                full_traceback=traceback.format_exc(),
+                runtime_info=get_runtime_info(gpu_id),
+                retry_count=retry_count,
+                gpu_id=gpu_id,
+                duration_seconds=duration,
+                timestamp=get_timestamp(),
+            )
+        except Exception as e:
+            duration = time.time() - start_time
+            logger.error(f"Eval exception for {entry.run_id}/{policy}/{task}: {e}")
+            return EvalResult(
+                run_id=entry.run_id,
+                run_path=entry.run_path,
+                policy=policy,
+                task=task,
+                eval_type=eval_type,
+                metric_name="",  # No metric for failures
+                metric_value=0.0,
+                status=EvalStatus.FAILED,
+                error=str(e),
+                error_type=ErrorType.UNKNOWN,
+                full_traceback=traceback.format_exc(),
+                runtime_info=get_runtime_info(gpu_id),
+                retry_count=retry_count,
+                gpu_id=gpu_id,
+                duration_seconds=duration,
+                timestamp=get_timestamp(),
+            )
 
 
 def _eval_worker(args):
@@ -521,15 +711,26 @@ def evaluate_adapters(
 
 
 def _save_result(result: EvalResult, config: PESSConfig):
-    """Save a single result to JSONL and CSV."""
-    # Append to JSONL
+    """
+    Save a single result to JSONL and CSV.
+
+    For failures (status=failed):
+    - Writes to results.jsonl (full record)
+    - Writes to results.csv (with status column for filtering)
+    - Writes detailed error info to errors.jsonl (full traceback, runtime info)
+
+    For successes (status=ok):
+    - Writes to results.jsonl
+    - Writes to results.csv
+    """
+    # Always append to JSONL (complete record)
     append_jsonl(
         config.results_dir / "results.jsonl",
         result.to_dict(),
         lock=True,
     )
 
-    # Append to CSV with subset of fields
+    # Append to CSV with subset of fields (includes status for filtering)
     csv_record = {
         "run_id": result.run_id,
         "policy": result.policy,
@@ -537,6 +738,7 @@ def _save_result(result: EvalResult, config: PESSConfig):
         "eval_type": result.eval_type,
         "metric_name": result.metric_name,
         "metric_value": result.metric_value,
+        "status": result.status,
         "duration_seconds": result.duration_seconds,
         "error": result.error,
         "timestamp": result.timestamp,
@@ -547,8 +749,33 @@ def _save_result(result: EvalResult, config: PESSConfig):
         csv_record,
         fieldnames=[
             "run_id", "policy", "task", "eval_type",
-            "metric_name", "metric_value", "duration_seconds",
+            "metric_name", "metric_value", "status", "duration_seconds",
             "error", "timestamp",
         ],
         lock=True,
     )
+
+    # For failures, also write detailed error log
+    if result.status == EvalStatus.FAILED:
+        error_record = {
+            "timestamp": result.timestamp,
+            "run_id": result.run_id,
+            "run_path": result.run_path,
+            "policy": result.policy,
+            "task": result.task,
+            "eval_type": result.eval_type,
+            "error_type": result.error_type,
+            "error": result.error,
+            "full_traceback": result.full_traceback,
+            "runtime_info": result.runtime_info,
+            "edited_adapter_path": result.edited_adapter_path,
+            "eval_output_path": result.eval_output_path,
+            "gpu_id": result.gpu_id,
+            "duration_seconds": result.duration_seconds,
+            "retry_count": result.retry_count,
+        }
+        append_error_log(
+            config.results_dir / "errors.jsonl",
+            error_record,
+            lock=True,
+        )

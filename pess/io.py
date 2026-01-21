@@ -265,10 +265,47 @@ def get_result_fieldnames() -> List[str]:
         "eval_type",
         "metric_name",
         "metric_value",
+        "status",
         "edited_adapter_path",
         "eval_output_path",
         "gpu_id",
         "duration_seconds",
         "error",
         "timestamp",
+    ]
+
+
+def append_error_log(
+    path: Path,
+    error_record: Dict[str, Any],
+    lock: bool = True,
+):
+    """
+    Append an error record to the errors JSONL log.
+
+    This provides detailed error information separate from the main results,
+    including full tracebacks and runtime information for debugging.
+
+    Args:
+        path: Path to errors.jsonl file
+        error_record: Dictionary with error details
+        lock: Whether to use file locking
+    """
+    append_jsonl(path, error_record, lock=lock)
+
+
+def get_error_csv_fieldnames() -> List[str]:
+    """Get fieldnames for errors CSV."""
+    return [
+        "timestamp",
+        "run_id",
+        "policy",
+        "task",
+        "eval_type",
+        "error_type",
+        "error",
+        "edited_adapter_path",
+        "gpu_id",
+        "duration_seconds",
+        "retry_count",
     ]
